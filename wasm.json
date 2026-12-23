@@ -1,0 +1,30 @@
+{
+  "abi": 1,
+  "verified": true,
+  "requires": [
+    "http.v1",
+    "http.timeout.v1",
+    "accounts.cas.v1",
+    "accounts.identity.v1",
+    "clock.v1",
+    "random.v1",
+    "locks.v1",
+    "state.v1",
+    "catalog.v1",
+    "settings.schema.v1",
+    "settings.v1",
+    "chat.stream.v1",
+    "login.forms.v1",
+    "login.interaction.v1",
+    "login.sms.v1",
+    "sessions.v1",
+    "errors.v1"
+  ],
+  "origins": [
+    "https://api.todayai.cn",
+    "https://auth.todayai.cn",
+    "https://todayai.cn"
+  ],
+  "memory_mib": 128,
+  "concurrency": 8
+}
