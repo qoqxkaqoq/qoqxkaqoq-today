@@ -8,16 +8,23 @@ pub enum Region {
     Global,
 }
 
-pub const APP_VERSION: &str = "2.0.0";
-pub const CLIENT_PLATFORM: &str = "web";
-pub const USER_AGENT: &str = "TodayDesktop/1.24.0 (web)";
+// 官方 Windows PC 桌面客户端标识（解包官方安装包 v1.31.1 核对）：
+// Electron 主进程拦截器对 API 请求强制设置 X-App-Version=1.31.1、X-Client-Platform=windows-client，
+// UA 由 createDesktopUserAgent 拼接（Chrome 内核 + TodayDesktop/<版本> + TodayPlatform/Windows）。
+pub const APP_VERSION: &str = "1.31.1";
+pub const CLIENT_PLATFORM: &str = "windows-client";
+pub const USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.7871.250 Safari/537.36 TodayDesktop/1.31.1 TodayPlatform/Windows";
+/// 官方桌面端页面所在的本地回环 origin（CDP 抓包实测 Origin/Referer 原值，非外网网页域名）。
+pub const DESKTOP_ORIGIN: &str = "http://today-desktop.localhost";
+pub const DESKTOP_REFERER: &str = "http://today-desktop.localhost/";
 
-/// 与官方 Web 客户端对齐的基础能力声明；不含 `pricing.model_options.v2`，
-/// 以便 `/v1/pricing/status` 继续返回 v1 兼容目录作为兜底。
-pub const CLIENT_CAPABILITIES: &str = "chat.automation_card.v1,chat.brief_card.v1,chat.browser.v1,chat.connector_automation_card.v1,chat.connector_auth_card.v1,chat.follow_up_recommendations.v1,chat.qa_single_select.immediate.v1,chat.qa_cardflow_single.v1,chat.message_reactions.unicode.v1,connectors.account_management.v1,pricing.cn_usage_locked_recovery.v1";
+/// 官方桌面客户端唯一的能力声明（逐字取自桌面端 `CLIENT_CAPABILITIES_HEADER_VALUE`，
+/// 实测在 718 全量声明下 `model-services/*` 与兜底 `pricing/*` 均正常返回完整目录）。
+pub const CLIENT_CAPABILITIES: &str = "chat.automation_card.v1,chat.brief_card.v1,chat.browser.v1,chat.external_app_card.v3,chat.connector_automation_card.v1,chat.connector_auth_card.v1,chat.follow_up_recommendations.v1,chat.qa_single_select.immediate.v1,chat.qa_cardflow_single.v1,chat.message_actions.v1,chat.message_reactions.unicode.v1,chat.phone_call.v1,chat.typing_activity.v1,chat.vault_form.v1,chat.vault_form.v2,chat.vault_form.credential.v1,chat.vault_form.generic.v1,connectors.account_management.v1,phone_call.live.v1,phone_call.timeline.v1,pricing.cn_alipay_monthly_upgrade.v1,pricing.cn_usage_locked_recovery.v1,pricing.model_options.v2,pricing.pro_plus.v1,pricing.usage_breakdown_tags.v1,ideas.connector_guidance.v1,settings.connect_agents.v1";
 
-/// `/v1/model-services/*` 端点附带的能力声明。
-pub const MODEL_SERVICES_CAPABILITIES: &str = "chat.automation_card.v1,chat.brief_card.v1,chat.browser.v1,chat.connector_automation_card.v1,chat.connector_auth_card.v1,chat.follow_up_recommendations.v1,chat.qa_single_select.immediate.v1,chat.qa_cardflow_single.v1,chat.message_reactions.unicode.v1,connectors.account_management.v1,pricing.cn_usage_locked_recovery.v1,pricing.model_options.v2";
+/// `/v1/model-services/*` 端点附带的能力声明（与桌面端全局能力串一致）。
+pub const MODEL_SERVICES_CAPABILITIES: &str = CLIENT_CAPABILITIES;
 
 impl Region {
     pub fn id(self) -> &'static str {
@@ -196,5 +203,21 @@ mod tests {
         assert_eq!(model["id"], "today");
         assert_eq!(model["optionId"], "");
         assert_eq!(model["supportsImages"], false);
+    }
+
+    #[test]
+    fn user_agent_and_platform_match_official_pc_desktop() {
+        assert_eq!(APP_VERSION, "1.31.1");
+        assert_eq!(CLIENT_PLATFORM, "windows-client");
+        assert_eq!(DESKTOP_ORIGIN, "http://today-desktop.localhost");
+        assert_eq!(DESKTOP_REFERER, "http://today-desktop.localhost/");
+        assert_eq!(CLIENT_CAPABILITIES, MODEL_SERVICES_CAPABILITIES);
+        assert_eq!(CLIENT_CAPABILITIES.split(',').count(), 27);
+        assert_eq!(
+            USER_AGENT,
+            format!(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.7871.250 Safari/537.36 TodayDesktop/{APP_VERSION} TodayPlatform/Windows"
+            )
+        );
     }
 }

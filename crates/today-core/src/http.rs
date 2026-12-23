@@ -2,18 +2,16 @@
 
 use agent2api_wasm_sdk::{self as sdk, http, json, Error, Result, Value};
 
-use crate::{account, errors, util, Region};
+// 渠道约定：API 请求统一走官方 Windows PC 桌面渠道头（`base_headers`：`windows-client` +
+// `1.31.1` + TodayDesktop UA，不带外网 Origin/Referer），不使用 Android 头。网页版前端不存在的 `/registry/devices` 不再调用，`X-Device-Id`
+// 使用与网页版 localStorage 一致的本地稳定 `web_<uuid>`。
+
+use crate::{errors, util, Region};
 
 pub const MAX_RESPONSE: usize = 4 * 1024 * 1024;
 /// Today 单条 canonical 消息请求体硬限。
 pub const BODY_LIMIT: usize = 1024 * 1024;
 const REQUEST_TIMEOUT_MS: u64 = 30_000;
-
-/// 仅用于国内站「参考 CN 协议」（Android 客户端）的 User-Agent。
-pub const CN_UA: &str =
-    "Today/1.28.2 Version/1.28.2 Build/3351 Device/(Android)(arm64; Android 16) NetType/WiFi";
-/// 仅用于国内站参考 CN 协议的 Android 客户端能力声明。
-pub const CN_CLIENT_CAPS: &str = "chat.brief_card.v1,chat.qa_cardflow_single.v1,chat.health_metric_card.v1,chat.automation_card.v1,chat.follow_up_recommendations.v1,chat.message_reactions.unicode.v1,chat.browser.v1,connectors.account_management.v1";
 
 pub struct Reply {
     pub status: u16,
@@ -47,11 +45,13 @@ fn base_headers(
     json_body: bool,
     capabilities: &str,
 ) -> Value {
+    // 官方 Windows PC 桌面渠道头（CDP 线上抓包逐字核对）：X-Client-Platform=windows-client、
+    // X-App-Version=1.31.1、TodayDesktop UA，Origin/Referer 为本地回环域 http://today-desktop.localhost。
     let mut headers = json!({
         "accept": "application/json",
         "accept-language": region.accept_language(),
-        "origin": region.web_base(),
-        "referer": format!("{}/", region.web_base()),
+        "origin": crate::region::DESKTOP_ORIGIN,
+        "referer": crate::region::DESKTOP_REFERER,
         "x-app-version": crate::region::APP_VERSION,
         "x-client-capabilities": capabilities,
         "x-client-platform": crate::region::CLIENT_PLATFORM,
@@ -64,22 +64,6 @@ fn base_headers(
     }
     if json_body {
         headers["content-type"] = json!("application/json");
-    }
-    headers
-}
-
-/// 国内站参考 CN 协议的请求头（Android 客户端形状）。纯函数，不含 `x-device-id`。
-pub fn android_headers(token: &str, user_id: &str, json_body: bool) -> Value {
-    let mut headers = json!({
-        "Accept": "application/json",
-        "Authorization": format!("Bearer {token}"),
-        "X-User-Id": user_id,
-        "X-Client-Platform": "android",
-        "X-Client-Capabilities": CN_CLIENT_CAPS,
-        "User-Agent": CN_UA
-    });
-    if json_body {
-        headers["Content-Type"] = json!("application/json");
     }
     headers
 }
@@ -181,7 +165,11 @@ pub fn exchange_token(region: Region, cookie: &str) -> Result<(String, i64)> {
             "accept": "application/json",
             "content-type": "application/json",
             "accept-language": region.accept_language(),
-            "origin": region.web_base(),
+            "origin": crate::region::DESKTOP_ORIGIN,
+            "referer": crate::region::DESKTOP_REFERER,
+            "user-agent": crate::region::USER_AGENT,
+            "x-app-version": crate::region::APP_VERSION,
+            "x-client-platform": crate::region::CLIENT_PLATFORM,
             "cookie": jar
         });
         let reply = match request_raw(region, "POST", &url, headers, Some(&body), &[jar]) {
@@ -385,37 +373,11 @@ pub fn me(region: Region, token: &str, device: &str) -> Result<Value> {
     })
 }
 
-pub fn register_device(region: Region, token: &str, device: &str) -> Result<String> {
-    let body = json!({
-        "name": "Today Web",
-        "clientPlatform": crate::region::CLIENT_PLATFORM,
-        "clientType": "web-dashboard",
-        "platform": "web",
-        "version": crate::region::APP_VERSION,
-        "notificationEnabled": false,
-        "clientMachineId": device
-    });
-    let payload = request_json(
-        region,
-        "POST",
-        "/registry/devices",
-        token,
-        device,
-        Some(&body),
-        false,
-    )?;
-    payload["device"]["id"]
-        .as_str()
-        .or_else(|| payload.pointer("/data/device/id").and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| {
-            Error::http(502, "Today AI 设备注册响应里没有 device.id").with_code("protocol_error")
-        })
-}
+// ── 套餐 / 额度 / 模型档位（官方桌面端与网页版共用接口） ───────────────────────────────
 
-// ── 套餐 / 额度 / 模型档位 ────────────────────────────────────────────
+// 以下 `/v1/pricing/*` 与 `/v1/model-services/*` 均为官方桌面端内置前端与网页版实际调用的接口，
+// 统一走 `base_headers`（官方 PC 桌面渠道头），
+// 不再混用 Android 头，也不调用网页版没有的 `/registry/devices`。
 
 pub fn pricing_status(region: Region, token: &str, device: &str) -> Result<Value> {
     let payload = get(region, "/v1/pricing/status", token, device)?;
@@ -432,12 +394,8 @@ pub fn pricing_resets(region: Region, token: &str, device: &str) -> Result<Value
     Ok(payload["data"].clone())
 }
 
+/// 模型目录：`GET /v1/model-services/catalog`（桌面端与网页版共用接口，统一走 PC 桌面渠道头）。
 pub fn model_services_catalog(region: Region, token: &str, device: &str) -> Result<Value> {
-    // 国内站参考 CN 协议：Android 头 + X-User-Id 才返回与 App 一致的官方目录。
-    if region == Region::Cn {
-        let user_id = current_user_id(region)?;
-        return cn_request("GET", "/v1/model-services/catalog", token, &user_id, None);
-    }
     request_json(
         region,
         "GET",
@@ -508,12 +466,9 @@ pub fn custom_model_configs(region: Region, token: &str, device: &str) -> Result
     Ok(items)
 }
 
-/// 官方档位切换请求体。国内站官方模型（`providerId` 为空）必须声明 `type: "official"`；
-/// 其它站点与自定义 provider 维持旧形状，不猜测 custom type。
-fn selection_body(region: Region, option_id: &str, provider_id: &str) -> Value {
-    if region == Region::Cn && provider_id.is_empty() {
-        return json!({ "type": "official", "optionId": option_id });
-    }
+/// Web 原生切档请求体（官方网页版 `select` 实现：`{optionId}`，自定义模型附 `providerId`，
+/// 不带 App 特有的 `type: "official"`）。已在两站真实账号实测 200 生效。
+fn selection_body(option_id: &str, provider_id: &str) -> Value {
     let mut body = json!({ "optionId": option_id });
     if !provider_id.is_empty() {
         body["providerId"] = json!(provider_id);
@@ -521,32 +476,7 @@ fn selection_body(region: Region, option_id: &str, provider_id: &str) -> Value {
     body
 }
 
-/// 国内站官方档位切换：Android 头 + `{type:"official",optionId}`，`user_id` 取自账号 secret。
-fn put_selection_cn(token: &str, user_id: &str, option_id: &str) -> Result<()> {
-    let body = selection_body(Region::Cn, option_id, "");
-    cn_request(
-        "PUT",
-        "/v1/model-services/selection",
-        token,
-        user_id,
-        Some(&body),
-    )
-    .map(|_| ())
-}
-
-/// 账号 secret 里的稳定用户 id（`user_id` / `userId` / `uid`）。
-pub fn current_user_id(region: Region) -> Result<String> {
-    let record = account::current(region)?;
-    let user_id = util::text(&record["secret"], &["user_id", "userId", "uid"]);
-    if user_id.is_empty() {
-        return Err(
-            Error::http(409, "Today AI 账号缺少用户 id，无法按官方协议切换模型")
-                .with_code("identity_missing"),
-        );
-    }
-    Ok(user_id)
-}
-
+/// 切档：`PUT /v1/model-services/selection`（官方 PC 桌面渠道头 + `{optionId, providerId?}`）。
 pub fn put_model_services_selection(
     region: Region,
     token: &str,
@@ -554,17 +484,13 @@ pub fn put_model_services_selection(
     option_id: &str,
     provider_id: &str,
 ) -> Result<()> {
-    if region == Region::Cn && provider_id.is_empty() {
-        let user_id = current_user_id(region)?;
-        return put_selection_cn(token, &user_id, option_id);
-    }
     let reply = request_json(
         region,
         "PUT",
         "/v1/model-services/selection",
         token,
         device,
-        Some(&selection_body(region, option_id, provider_id)),
+        Some(&selection_body(option_id, provider_id)),
         true,
     )?;
     if let Some(returned) = reply
@@ -731,31 +657,6 @@ pub fn history(
     Ok(Page { items })
 }
 
-// ── 国内站 Android 客户端通道（仅用于官方模型目录与官方档位切换） ──────────
-//
-// 国内站官方目录与官方档位切换用 Android 头 + `type: "official"` 实测稳定 200；
-// 对话发送与回复轮询统一走上方 canonical `new_task` 独立任务会话，不再用 `/v2/messages`。
-
-/// 内部：国内站 CN 协议请求。域名只经 `Region::Cn.api`，token 只作为脱敏密钥，
-/// 响应统一交给 `ok` 判定 2xx + 业务成功。
-fn cn_request(
-    method: &str,
-    path: &str,
-    token: &str,
-    user_id: &str,
-    body: Option<&Value>,
-) -> Result<Value> {
-    let reply = request_raw(
-        Region::Cn,
-        method,
-        &Region::Cn.api(path),
-        android_headers(token, user_id, body.is_some()),
-        body,
-        &[token],
-    )?;
-    ok(Region::Cn, reply, &[token])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -784,23 +685,26 @@ mod tests {
     }
 
     #[test]
-    fn android_headers_match_the_cn_android_client_and_carry_no_device_id() {
-        let headers = android_headers("tok", "user-1", true);
-        assert_eq!(headers["Accept"], "application/json");
-        assert_eq!(headers["Authorization"], "Bearer tok");
-        assert_eq!(headers["X-User-Id"], "user-1");
-        assert_eq!(headers["X-Client-Platform"], "android");
-        assert_eq!(headers["X-Client-Capabilities"], CN_CLIENT_CAPS);
-        assert_eq!(headers["User-Agent"], CN_UA);
-        assert_eq!(headers["Content-Type"], "application/json");
-        assert!(headers.get("x-device-id").is_none());
-        assert!(headers.get("X-Device-Id").is_none());
-        let keys = headers.as_object().unwrap();
-        assert_eq!(keys.len(), 7);
+    fn api_headers_match_official_pc_desktop_identity() {
+        let h = headers(Region::Cn, Some("tok"), "web_dev_1", true);
+        assert_eq!(h["authorization"], "Bearer tok");
+        assert_eq!(h["x-client-platform"], "windows-client");
+        assert_eq!(h["x-app-version"], "1.31.1");
+        assert_eq!(h["user-agent"], crate::region::USER_AGENT);
+        assert_eq!(h["origin"], "http://today-desktop.localhost");
+        assert_eq!(h["referer"], "http://today-desktop.localhost/");
+        assert_eq!(h["x-device-id"], "web_dev_1");
+        assert_eq!(h["content-type"], "application/json");
+        assert!(h.get("X-User-Id").is_none());
+        assert!(h.get("x-user-id").is_none());
 
-        let get_headers = android_headers("tok", "user-1", false);
-        assert!(get_headers.get("Content-Type").is_none());
-        assert_eq!(get_headers.as_object().unwrap().len(), 6);
+        let mh = model_headers(Region::Cn, "tok", "web_dev_1");
+        assert_eq!(mh["user-agent"], crate::region::USER_AGENT);
+        assert_eq!(mh["x-client-platform"], "windows-client");
+        assert!(mh["x-client-capabilities"]
+            .as_str()
+            .unwrap()
+            .contains("pricing.model_options.v2"));
     }
 
     #[test]
@@ -852,18 +756,16 @@ mod tests {
     }
 
     #[test]
-    fn official_cn_selection_body_declares_type_but_others_do_not() {
-        let official = selection_body(Region::Cn, "model.glm-5.4", "");
-        assert_eq!(official["type"], "official");
+    fn selection_body_uses_web_native_option_id_without_type() {
+        let official = selection_body("model.glm-5.4", "");
         assert_eq!(official["optionId"], "model.glm-5.4");
-        assert_eq!(official.as_object().unwrap().len(), 2);
+        assert_eq!(official.as_object().unwrap().len(), 1);
+        assert!(official.get("type").is_none());
 
-        let custom = selection_body(Region::Cn, "custom.x", "provider-1");
-        assert!(custom.get("type").is_none());
+        let custom = selection_body("custom.x", "provider-1");
+        assert_eq!(custom["optionId"], "custom.x");
         assert_eq!(custom["providerId"], "provider-1");
-
-        let global = selection_body(Region::Global, "model.glm-5.4", "");
-        assert!(global.get("type").is_none());
-        assert_eq!(global["optionId"], "model.glm-5.4");
+        assert_eq!(custom.as_object().unwrap().len(), 2);
+        assert!(custom.get("type").is_none());
     }
 }

@@ -22,10 +22,6 @@ fn selection_key(region: Region) -> String {
     format!("today-selection:{}", region.id())
 }
 
-fn device_key(region: Region) -> String {
-    format!("today-device:{}", region.id())
-}
-
 /// `model.glm-5.4` → `glm-5.4`。
 pub fn slug(option_id: &str) -> String {
     let trimmed = option_id.trim();
@@ -337,41 +333,17 @@ pub fn selected(region: Region) -> (String, &'static str) {
     (saved["selected"].as_str().unwrap_or("").to_string(), source)
 }
 
-/// 注册过的设备 id 缓存在账号状态里；缺失或站点不符时重新注册。
-pub fn device(region: Region, token: &str) -> Result<String> {
+/// Web 原生 `X-Device-Id`：与官方网页版 localStorage `today:web-device-id` 一致的
+/// 本地稳定 `web_<uuid>`，不调用网页版前端不存在的 `/registry/devices` 注册接口。
+pub fn device(region: Region, _token: &str) -> Result<String> {
     let record = account::current(region)?;
     let fallback = util::text(&record["secret"], &["device_id"]);
-    let saved = state::get(Scope::Account, &device_key(region), 1)
-        .map(|snapshot| snapshot.value)
-        .unwrap_or(Value::Null);
-    if saved["region"].as_str() == Some(region.id()) {
-        if let Some(id) = saved["id"].as_str().filter(|id| !id.is_empty()) {
-            return Ok(id.to_string());
-        }
-    }
     let machine = if fallback.is_empty() {
         util::device_id(region.id())
     } else {
         fallback
     };
-    match http::register_device(region, token, &machine) {
-        Ok(id) => {
-            let snapshot = state::get(Scope::Account, &device_key(region), 1)?;
-            if snapshot.compatible {
-                let _ = state::compare_exchange(
-                    Scope::Account,
-                    &device_key(region),
-                    1,
-                    snapshot.revision,
-                    json!({ "id": id, "region": region.id() }),
-                    0,
-                );
-            }
-            Ok(id)
-        }
-        // 注册失败时保留机器 id，轮询与发送仍可兜底。
-        Err(_) => Ok(machine),
-    }
+    Ok(machine)
 }
 
 fn load_with_context(
@@ -568,11 +540,12 @@ fn cache_selected(region: Region, option_id: &str, source: &str) {
 
 /// 已在账号锁内执行的切档（调用方需已持有 `AccountLock`，切档与发消息入队共用同一把锁）。
 ///
-/// 国内站实测策略（真实 Pro 账号验证）：
-/// - 切档前用 `GET /v1/model-services/selection` 核对上游真实选中档位，不盲信本地缓存。
-/// - 官方档位优先走 Android `{type:"official",optionId}`（`put_selection_cn`，实测 200）；
-///   对临时 5xx/429 做最多 3 次重试；遇到 400/404/405/422/501 时回退 `pricing/model-option`
-///   （国内站实测 200 可用，不同于国际站免费号 403）。
+/// 国内站策略（统一 Web 原生渠道，真实 Pro 账号验证）：
+/// - 查档与目录均为桌面端/网页版共用接口：`GET /v1/model-services/selection`、`GET /v1/model-services/catalog`，
+///   统一走官方 Windows PC 桌面渠道头（`windows-client` / `1.31.1` / 桌面 UA / 回环 Origin）。
+/// - 切档走 `PUT /v1/model-services/selection`（请求体 `{optionId, providerId?}`，桌面渠道实测 200 生效），
+///   对临时 5xx/429 做最多 3 次重试；遇到 400/404/405/422/501 时回退 `PUT /v1/pricing/model-option`
+///   （桌面渠道下国内站实测 200 可用，不同于国际站免费号 403）。
 /// - 切档失败或复核不一致明确报错，绝不静默用其它模型冒充目标模型回答。
 pub fn select_locked(
     region: Region,
@@ -601,7 +574,7 @@ pub fn select_locked(
 
     let mut via_pricing = provider_id.is_empty() && source == "pricing";
     let mut result = do_put_with_retry(region, token, device, &option_id, &provider_id, via_pricing);
-    // 国内站官方档位允许回退 pricing/model-option（实测 200）；自定义 provider 不跨通道猜测。
+    // 国内站官方档位允许回退 pricing/model-option（桌面渠道实测 200）；自定义 provider 不跨通道猜测。
     if provider_id.is_empty() && !via_pricing {
         if let Err(error) = &result {
             if matches!(error.status, Some(400 | 404 | 405 | 422 | 501)) {

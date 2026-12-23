@@ -40,7 +40,22 @@ node scripts/verify.mjs dist/<id>-<version>-wasm32-unknown-unknown.zip
 
 联网来源与所需宿主能力见 `wasm.json`。插件不读取本地目录，不携带 UI。
 
+## 接口渠道归属
+
+采用**官方 Windows PC 桌面渠道**（解包官方国内桌面版安装包 `v1.31.1` 核对实现，并用真实 Pro 账号实测）：
+
+- **请求头来源验证**：解包官方安装包源码 + 隔离启动官方桌面版用 CDP 抓取 `requestWillBeSentExtraInfo`（网络栈最终发出的真实请求头）双重核对一致。
+- **统一 PC 桌面请求头**：`X-Client-Platform: windows-client`、`X-App-Version: 1.31.1`、`User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.7871.250 Safari/537.36 TodayDesktop/1.31.1 TodayPlatform/Windows`、完整能力头（含 `pricing.model_options.v2`），`Origin: http://today-desktop.localhost`、`Referer: http://today-desktop.localhost/`，`X-Client-Capabilities` 统一使用桌面端唯一能力串。Cookie 换 token（`/api/token`）亦使用同一 UA、平台头与回环 Origin，验证码登录请求使用同一 UA。
+- **使用的接口（桌面端与网页版共用）**：手机 OTP 登录 `/api/auth/*`、Cookie 换 token `/api/token`、`GET /v1/users/me`、`GET /v1/pricing/status`、`PUT /v1/pricing/model-option`（切档兜底，实测 200）、`GET /v1/model-services/catalog`、`GET /v1/model-services/selection`、`PUT /v1/model-services/selection`（切档，请求体 `{optionId, providerId?}`，桌面渠道实测 200）、`POST /v1/messages`（`new_task` 独立任务会话）、`GET /v1/conversations/messages`。
+- **不再混用 Android 渠道**：原「目录/切档走 Android 头 + `type:"official"`、对话走 Web」会导致同一账号在请求间切换客户端平台标识；现全部统一为桌面渠道。`/registry/devices` 仅用于桌面端 WebSocket 长连接设备标识，本插件 HTTP 轮询不调用。
+
 ## 更新记录
+
+### 0.1.3
+- **消除渠道混用，全部接口统一为官方 Windows PC 桌面渠道**（解包官方桌面端安装包核对源码并实测）：
+  - 统一请求身份为官方桌面版：`X-Client-Platform: windows-client`、`X-App-Version: 1.31.1`、完整桌面 `User-Agent`（含 `TodayDesktop/1.31.1 TodayPlatform/Windows`），`Origin`/`Referer` 对齐桌面端本地回环域 `http://today-desktop.localhost`；`/api/token` 换票请求同步使用一致的 UA、平台头与回环 Origin。全请求统一使用桌面端唯一能力串。
+  - 模型目录、查档、切档不再切 Android 身份，改走桌面端与网页版共用的 `/v1/model-services/*`（切档 body `{optionId, providerId?}`），保留同为桌面/网页共用的 `PUT /v1/pricing/model-option` 作为切档兜底（400/404/405/422/501 时回退，国内实测 200）。
+  - 移除 HTTP 模式下多余的 `/registry/devices` 调用，`X-Device-Id` 使用本地稳定 `web_<uuid>`。
 
 ### 0.1.2
 - **国内站对话改用 canonical 独立任务会话（`new_task`），彻底修复串上下文、串答案与提前截断**（基于国内站真实账号实测）：
