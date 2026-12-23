@@ -545,69 +545,130 @@ pub fn resolve(models: &[Value], selected: &str, requested: &str) -> Option<Valu
     None
 }
 
-/// 切档：v2 优先，服务端 404/405/501 时回退 v1；v1 来源则反向回退。
-pub fn select(
+fn cache_selected(region: Region, option_id: &str, source: &str) {
+    let mut value = remembered(region);
+    if !value.is_object() {
+        value = json!({});
+    }
+    value["selected"] = json!(option_id);
+    value["source"] = json!(source);
+    value["region"] = json!(region.id());
+    value["fetchedAt"] = json!(sdk::now());
+    if let Ok(snapshot) = state::get(Scope::Account, &selection_key(region), 1) {
+        let _ = state::compare_exchange(
+            Scope::Account,
+            &selection_key(region),
+            1,
+            snapshot.revision,
+            value,
+            SELECTION_TTL_MS,
+        );
+    }
+}
+
+/// 已在账号锁内执行的切档（调用方需已持有 `AccountLock`，切档与发消息入队共用同一把锁）。
+///
+/// 国内站实测策略（真实 Pro 账号验证）：
+/// - 切档前用 `GET /v1/model-services/selection` 核对上游真实选中档位，不盲信本地缓存。
+/// - 官方档位优先走 Android `{type:"official",optionId}`（`put_selection_cn`，实测 200）；
+///   对临时 5xx/429 做最多 3 次重试；遇到 400/404/405/422/501 时回退 `pricing/model-option`
+///   （国内站实测 200 可用，不同于国际站免费号 403）。
+/// - 切档失败或复核不一致明确报错，绝不静默用其它模型冒充目标模型回答。
+pub fn select_locked(
     region: Region,
     token: &str,
     device: &str,
     model: &Value,
     source: &str,
 ) -> Result<()> {
-    let option_id = model["optionId"].as_str().unwrap_or("");
-    let provider_id = model["providerId"].as_str().unwrap_or("");
+    let option_id = model["optionId"].as_str().unwrap_or("").trim().to_string();
+    let provider_id = model["providerId"].as_str().unwrap_or("").trim().to_string();
     if option_id.is_empty() {
         return Ok(());
     }
-    let (selected_id, _) = selected(region);
-    if selected_id == option_id {
-        return Ok(());
+
+    match http::current_model_services_option(region, token, device) {
+        Ok(Some(current)) if current == option_id => {
+            cache_selected(region, &option_id, "model-services");
+            return Ok(());
+        }
+        Ok(_) => {}
+        Err(error) if errors::is_auth_failure(&error) || errors::host_failure(&error) => {
+            return Err(error);
+        }
+        Err(_) => {}
     }
-    let _lock = sdk::AccountLock::acquire()?;
-    let (selected_id, _) = selected(region);
-    if selected_id == option_id {
-        return Ok(());
+
+    let mut via_pricing = provider_id.is_empty() && source == "pricing";
+    let mut result = do_put_with_retry(region, token, device, &option_id, &provider_id, via_pricing);
+    // 国内站官方档位允许回退 pricing/model-option（实测 200）；自定义 provider 不跨通道猜测。
+    if provider_id.is_empty() && !via_pricing {
+        if let Err(error) = &result {
+            if matches!(error.status, Some(400 | 404 | 405 | 422 | 501)) {
+                via_pricing = true;
+                result = http::put_model_option(region, token, device, &option_id);
+            }
+        }
     }
-    let result = if source == "pricing" {
-        http::put_model_option(region, token, device, option_id).or_else(|error| {
-            fallback_status(error, &|| {
-                http::put_model_services_selection(region, token, device, option_id, provider_id)
-            })
-        })
-    } else {
-        http::put_model_services_selection(region, token, device, option_id, provider_id).or_else(
-            |error| {
-                fallback_status(error, &|| {
-                    http::put_model_option(region, token, device, option_id)
-                })
-            },
+
+    if let Err(error) = result {
+        if errors::is_auth_failure(&error) || errors::host_failure(&error) {
+            return Err(error);
+        }
+        return Err(Error::http(
+            error.status.unwrap_or(502),
+            format!("切换模型档位到 {option_id} 失败：{}", error.message),
         )
-    };
-    result?;
-    let saved = remembered(region);
-    let snapshot = state::get(Scope::Account, &selection_key(region), 1)?;
-    let mut value = saved;
-    if !value.is_object() {
-        value = json!({ "source": source, "fetchedAt": sdk::now(), "region": region.id() });
+        .with_code(error.code.unwrap_or_else(|| "model_select_failed".to_string())));
     }
-    value["selected"] = json!(option_id);
-    value["region"] = json!(region.id());
-    state::compare_exchange(
-        Scope::Account,
-        &selection_key(region),
-        1,
-        snapshot.revision,
-        value,
-        SELECTION_TTL_MS,
-    )?;
+
+    // PUT 后复核一次上游真实选中项，确保档位确实切过去了再发消息。
+    if let Ok(Some(current)) = http::current_model_services_option(region, token, device) {
+        if current != option_id {
+            return Err(
+                Error::http(502, format!("切档未生效：期望 {option_id}，上游仍为 {current}"))
+                    .with_code("option_mismatch"),
+            );
+        }
+    }
+    cache_selected(
+        region,
+        &option_id,
+        if via_pricing { "pricing" } else { "model-services" },
+    );
     Ok(())
 }
 
-fn fallback_status(error: Error, retry: &dyn Fn() -> Result<()>) -> Result<()> {
-    if matches!(error.status, Some(400 | 404 | 405 | 422 | 501)) {
-        retry()
-    } else {
-        Err(error)
+fn do_put_with_retry(
+    region: Region,
+    token: &str,
+    device: &str,
+    option_id: &str,
+    provider_id: &str,
+    via_pricing: bool,
+) -> Result<()> {
+    let mut last: Option<Error> = None;
+    for attempt in 0..3u32 {
+        let res = if via_pricing {
+            http::put_model_option(region, token, device, option_id)
+        } else {
+            http::put_model_services_selection(region, token, device, option_id, provider_id)
+        };
+        match res {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                let retryable = error
+                    .status
+                    .is_some_and(|status| status >= 500 || status == 429);
+                last = Some(error);
+                if !retryable || attempt == 2 {
+                    break;
+                }
+                sdk::sleep(1_200)?;
+            }
+        }
     }
+    Err(last.unwrap_or_else(|| Error::http(502, "切档失败").with_code("model_select_failed")))
 }
 
 #[cfg(test)]

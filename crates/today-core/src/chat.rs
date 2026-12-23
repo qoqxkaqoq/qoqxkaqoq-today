@@ -7,7 +7,8 @@ use crate::{account, errors, http, models, util, Region};
 
 const POLL_INTERVAL_MS: u64 = 700;
 const RETRY_INTERVAL_MS: u64 = 1_400;
-const IDLE_TIMEOUT_MS: i64 = 90_000;
+/// 无进展空闲超时（不是总耗时上限）：思考/长任务首段可能超过 90 秒，放宽到 150 秒。
+const IDLE_TIMEOUT_MS: i64 = 150_000;
 const CHAT_TIMEOUT_MS: i64 = 30 * 60_000;
 const SESSION_TTL_MS: i64 = 7 * 24 * 3_600_000;
 const MAX_PROMPT_BYTES: usize = 1_000_000;
@@ -56,6 +57,7 @@ pub fn text_of_message(message: &Value) -> (String, String) {
 }
 
 /// 整条快照差分：`next` 比 `prev` 长则返回尾段。
+#[cfg(test)]
 pub fn delta_of(previous: &str, next: &str) -> Option<String> {
     if next.chars().count() <= previous.chars().count() {
         return None;
@@ -80,9 +82,18 @@ pub fn is_reply_to(message: &Value, client_message_id: &str) -> bool {
         .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(client_message_id)))
 }
 
+/// 判断历史项是否属于本轮回复：严格按 `originClientMessageId` / `originClientMessageIds`
+/// 匹配，不用 `threadId` 模糊兜底（避免串到别人的答案）。
+fn is_turn_reply(message: &Value, client_message_id: &str) -> bool {
+    is_reply_to(message, client_message_id)
+}
+
+/// 整轮回复是否结束：上游中间片段（含 `👍` 反应、开场白）也带 `state: "completed"`
+/// 但 `isFinal: false`，只有 `isFinal == true` 才是本轮最终消息；缺 `isFinal` 字段时才回退看 `state`。
 pub fn is_done(message: &Value) -> bool {
-    message["isFinal"] == true
-        || matches!(message["state"].as_str(), Some("completed" | "interrupted"))
+    message["isFinal"]
+        .as_bool()
+        .unwrap_or_else(|| matches!(message["state"].as_str(), Some("completed" | "interrupted")))
 }
 
 fn is_failed(message: &Value) -> bool {
@@ -182,12 +193,14 @@ impl Output {
     }
 }
 
+#[cfg(test)]
 #[derive(Default)]
 struct Snapshot {
     answer: String,
     thinking: String,
 }
 
+#[cfg(test)]
 impl Snapshot {
     fn apply(&mut self, message: &Value) -> (Option<String>, Option<String>) {
         let (answer, thinking) = text_of_message(message);
@@ -217,28 +230,15 @@ fn poll_timeout(message: &str) -> Error {
     Error::http(504, message).with_code("upstream_timeout")
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Dispatch {
-    Reference,
-    Task,
-}
-
-/// 国内站走参考实现的 legacy 消息接口；国际站保持原有 task 会话流程。
-fn dispatch(region: Region) -> Dispatch {
-    match region {
-        Region::Cn => Dispatch::Reference,
-        Region::Global => Dispatch::Task,
-    }
-}
-
-pub fn forward(region: Region, params: Value) -> Result<()> {
-    match dispatch(region) {
-        Dispatch::Reference => forward_cn(region, params),
-        Dispatch::Task => forward_global(region, params),
-    }
-}
-
-fn forward_global(region: Region, mut params: Value) -> Result<()> {
+/// 国内站与国际站统一走 canonical 独立任务会话（`new_task`）流程。
+///
+/// 实测国内站原 legacy 主会话（`isMainChat: true` + `/v2/messages`）存在三类硬伤：
+/// 1. 主会话跨请求共享上下文（实测未带历史却能复述上一轮暗号），会读到 App 主对话内容；
+/// 2. 并发请求被上游合并进同一执行上下文，不同模型探针互相串答案/返回他人回复；
+/// 3. `/v2/messages` 混入反应/主动推送且未匹配 `originClientMessageId`、见到非空文字即返回，
+///    导致提前返回开场白或旧回复。
+/// 国内站 `new_task` 已实测返回 202 独立 `conversationId`，轮询 `isFinal=true` 正常。
+pub fn forward(region: Region, mut params: Value) -> Result<()> {
     let token = account::token(region, false)?;
     let record = account::current(region)?;
     if sdk::account_disabled(&record) {
@@ -282,12 +282,22 @@ fn forward_global(region: Region, mut params: Value) -> Result<()> {
     let key = (!session.is_empty() && !account_id.is_empty())
         .then(|| mapping_key(region, &account_id, &session));
     let known = match &key {
-        Some(key) if !bridge.active() => sdk::session_get(key)?
-            .is_object()
-            .then_some(sdk::session_get(key)?),
+        Some(key) if !bridge.active() => {
+            let saved = sdk::session_get(key)?;
+            saved.is_object().then_some(saved)
+        }
         _ => None,
     };
-    let first_turn = known.is_none();
+    let known_conversation = known
+        .as_ref()
+        .and_then(|item| item["conversationId"].as_str())
+        .filter(|id| !id.is_empty())
+        .unwrap_or("");
+    let known_task = known
+        .as_ref()
+        .and_then(|item| item["taskId"].as_str())
+        .unwrap_or("");
+    let first_turn = known_conversation.is_empty();
     let prompt = if bridge.active() {
         let history = serde_json::to_string(&body["messages"])
             .map_err(|_| Error::http(400, "Today AI 消息序列化失败"))?;
@@ -312,31 +322,34 @@ fn forward_global(region: Region, mut params: Value) -> Result<()> {
     let (selected, source) = models::selected(region);
     let model =
         models::resolve(&list, &selected, &requested).ok_or_else(|| invalid_model(&requested))?;
+    // 国内站官方档位统一走 model-services 切档，忽略历史缓存里遗留的 pricing 标记。
+    let source = if model["providerId"].as_str().unwrap_or("").is_empty() {
+        "model-services"
+    } else {
+        source
+    };
     let device = models::device(region, &token)?;
-    models::select(region, &token, &device, &model, source)?;
-    account::unchanged(&record)?;
 
+    // 「核对/切换档位 + 发送消息入队」必须在同一把账号锁内串行完成：
+    // 上游模型档位是账号级共享状态，若切完档释放锁后才发消息，并发请求会把档位切走。
     let client_message_id = util::uuid()?;
     let canonical = json!({ "parts": [{ "id": util::uuid()?, "type": "text", "text": prompt }] });
-    let reuse = known
-        .as_ref()
-        .filter(|known| known["conversationId"].is_string());
-    let accepted = match reuse {
-        Some(known) => {
-            let conversation_id = known["conversationId"].as_str().unwrap_or("");
-            let task_id = known["taskId"].as_str().unwrap_or("");
+    let accepted = {
+        let _select_lock = sdk::AccountLock::acquire()?;
+        models::select_locked(region, &token, &device, &model, source)?;
+        account::unchanged(&record)?;
+        if !known_conversation.is_empty() {
             match http::append_message(
                 region,
                 &token,
                 &device,
                 &client_message_id,
                 &canonical,
-                false,
-                conversation_id,
-                task_id,
+                known_conversation,
+                known_task,
             ) {
                 Ok(accepted) => accepted,
-                // 会话可能已被删除：清掉映射后只重建一次。
+                // 会话可能已被删除：清掉映射后重新创建独立任务会话一次。
                 Err(error) if matches!(error.status, Some(400 | 404)) => {
                     if let Some(key) = &key {
                         let _ = sdk::session_remove(key);
@@ -347,30 +360,31 @@ fn forward_global(region: Region, mut params: Value) -> Result<()> {
                         &device,
                         &client_message_id,
                         &canonical,
-                        true,
                         "",
                         "",
                     )?
                 }
                 Err(error) => return Err(error),
             }
+        } else {
+            http::append_message(
+                region,
+                &token,
+                &device,
+                &client_message_id,
+                &canonical,
+                "",
+                "",
+            )?
         }
-        None => http::append_message(
-            region,
-            &token,
-            &device,
-            &client_message_id,
-            &canonical,
-            true,
-            "",
-            "",
-        )?,
     };
+    let conversation_id = accepted.conversation_id.clone();
+    let thread_id = accepted.thread_id.clone();
     if let Some(key) = &key {
         let _ = sdk::session_put(
             key,
             json!({
-                "conversationId": accepted.conversation_id, "taskId": accepted.task_id,
+                "conversationId": conversation_id, "threadId": thread_id, "taskId": accepted.task_id,
                 "systemSent": true, "createdAt": sdk::now()
             }),
             SESSION_TTL_MS,
@@ -379,12 +393,13 @@ fn forward_global(region: Region, mut params: Value) -> Result<()> {
 
     let chat_id = format!("chatcmpl-{}", &util::uuid()?.replace('-', "")[..32]);
     let mut output = Output::new(&requested, &chat_id);
-    let mut snapshot = Snapshot::default();
-    let mut cursor: Option<String> = None;
+    let mut final_answer = String::new();
+    let mut last_nonempty_answer = String::new();
+    let mut last_signature = String::new();
     let mut failures: u8 = 0;
     let started_at = sdk::now();
     let mut last_progress = started_at;
-    let result = (|| -> Result<Option<Value>> {
+    let result = (|| -> Result<()> {
         loop {
             let now = sdk::now();
             if now.saturating_sub(started_at) > CHAT_TIMEOUT_MS {
@@ -392,15 +407,17 @@ fn forward_global(region: Region, mut params: Value) -> Result<()> {
             }
             if now.saturating_sub(last_progress) > IDLE_TIMEOUT_MS {
                 return Err(poll_timeout(
-                    "等待 Today AI 回复超过 90 秒没有新进展（上游可能仍在生成）",
+                    "等待 Today AI 回复超过 150 秒没有新进展（上游可能仍在生成）",
                 ));
             }
+            // 每次拉最新 50 条并按 originClientMessageId 精确过滤本轮：
+            // 不把 paging.nextCursor（往前翻旧页的游标）当 after 增量游标。
             let page = match http::history(
                 region,
                 &token,
                 &device,
-                &accepted.conversation_id,
-                cursor.as_deref(),
+                &conversation_id,
+                None,
                 50,
             ) {
                 Ok(page) => {
@@ -423,9 +440,11 @@ fn forward_global(region: Region, mut params: Value) -> Result<()> {
                 }
                 Err(error) => return Err(error),
             };
-            let mut finished: Option<Value> = None;
+
+            let mut signature = String::new();
+            let mut done_candidate: Option<String> = None;
             for message in &page.items {
-                if !is_reply_to(message, &client_message_id) {
+                if !is_turn_reply(message, &client_message_id) {
                     continue;
                 }
                 if is_failed(message) {
@@ -435,157 +454,39 @@ fn forward_global(region: Region, mut params: Value) -> Result<()> {
                     )
                     .with_code("upstream_error"));
                 }
-                let (thinking_delta, answer_delta) = snapshot.apply(message);
-                if let Some(delta) = thinking_delta {
-                    output.emit(json!({ "reasoning_content": delta }), None)?;
-                    last_progress = sdk::now();
+                let (answer, _) = text_of_message(message);
+                let id = message["id"].as_str().unwrap_or("");
+                signature.push_str(&format!("{id}:{}|", answer.chars().count()));
+                if !answer.trim().is_empty() {
+                    last_nonempty_answer = answer.clone();
                 }
-                if let Some(delta) = answer_delta {
-                    last_progress = sdk::now();
-                    // 工具模式的正文含 marker JSON，不能边生成边发给客户端。
-                    if !bridge.active() {
-                        output.emit(json!({ "content": delta }), None)?;
-                    }
-                }
+                // 只有 isFinal=true 才算本轮整轮完成，忽略中间片段（开场白 / 👍 反应）。
                 if is_done(message) {
-                    finished = Some(message.clone());
-                    break;
+                    done_candidate = Some(answer);
                 }
             }
-            if finished.is_some() {
-                return Ok(finished);
+
+            if signature != last_signature {
+                last_signature = signature;
+                last_progress = sdk::now();
             }
-            if let Some(next) = page.next_cursor {
-                cursor = Some(next);
-            } else if let Some(last) = page.items.last().and_then(|item| item["cursor"].as_str()) {
-                cursor = Some(last.to_string());
+
+            if let Some(text) = done_candidate {
+                final_answer = if text.trim().is_empty() {
+                    last_nonempty_answer.clone()
+                } else {
+                    text
+                };
+                return Ok(());
             }
             sdk::sleep(POLL_INTERVAL_MS)?;
         }
     })();
     account::unchanged(&record)?;
-    match result {
-        Ok(_) => {}
-        Err(mut error) => return finish_error(&mut output, &mut error, &[&token]),
+    if let Err(mut error) = result {
+        return finish_error(&mut output, &mut error, &[&token]);
     }
-    finish_reply(&mut output, &bridge, &snapshot.answer, &token, true)
-}
-
-/// 国内站走 legacy main-chat：发送一条消息后轮询 /v2/messages 历史。
-fn forward_cn(region: Region, mut params: Value) -> Result<()> {
-    let token = account::token(region, false)?;
-    let record = account::current(region)?;
-    if sdk::account_disabled(&record) {
-        return Err(Error::http(409, "Today AI 账号已停用").with_code("account_disabled"));
-    }
-    let user_id = util::text(&record["secret"], &["user_id", "userId", "uid"]);
-    if user_id.is_empty() {
-        return Err(
-            Error::http(409, "Today AI 账号缺少稳定身份，请重新导入凭据")
-                .with_code("identity_missing"),
-        );
-    }
-    let body = sdk::take_body(&mut params).unwrap_or(Value::Null);
-    drop(params);
-    if !body.is_object() {
-        return Err(Error::http(400, "Today AI 请求体必须是 JSON 对象"));
-    }
-    if body["n"].is_number() && body["n"].as_u64() != Some(1) {
-        return Err(Error::http(
-            400,
-            "Today AI 一次只支持一个候选回复（n 必须为 1）",
-        ));
-    }
-    let messages = body["messages"]
-        .as_array()
-        .ok_or_else(|| Error::http(400, "Today AI 请求缺少 messages 数组"))?;
-    if messages.is_empty() {
-        return Err(Error::http(400, "Today AI 请求的 messages 不能为空"));
-    }
-    let requested = body["model"]
-        .as_str()
-        .map(str::trim)
-        .filter(|model| !model.is_empty())
-        .unwrap_or("default")
-        .to_string();
-    let bridge = ToolBridge::new(&body)?;
-    let prompt = if bridge.active() {
-        let history = serde_json::to_string(&body["messages"])
-            .map_err(|_| Error::http(400, "Today AI 消息序列化失败"))?;
-        let prompt = format!("{}{history}", bridge.instruction());
-        if prompt.len() > MAX_TOOL_PROMPT_BYTES {
-            return Err(Error::http(413, "Today AI 工具上下文超过 8 MiB 上限")
-                .with_code("plugin_request_too_large"));
-        }
-        prompt
-    } else {
-        prompt_from_messages(messages, true)?
-    };
-    if prompt.len() > MAX_PROMPT_BYTES && !bridge.active() {
-        return Err(
-            Error::http(413, "Today AI 单条消息超过 1 MiB 上限，请缩短上下文")
-                .with_code("plugin_request_too_large"),
-        );
-    }
-
-    let catalog = models::current(region)?;
-    let list = catalog["models"].as_array().cloned().unwrap_or_default();
-    let (selected, source) = models::selected(region);
-    let model =
-        models::resolve(&list, &selected, &requested).ok_or_else(|| invalid_model(&requested))?;
-    // 基线在切换模型前取得；发送前必须成功。
-    let baseline = http::history_cn(&token, &user_id, "")?.latest_created;
-    // 官方档位走 Android 协议，不需要设备；自定义模型或 v1 兜底再注册 Web 设备。
-    let device =
-        if source == "model-services" && model["providerId"].as_str().unwrap_or("").is_empty() {
-            String::new()
-        } else {
-            models::device(region, &token)?
-        };
-    let source = if model["providerId"].as_str().unwrap_or("").is_empty() {
-        "model-services"
-    } else {
-        source
-    };
-    models::select(region, &token, &device, &model, source)?;
-    account::unchanged(&record)?;
-
-    let client_message_id = util::uuid()?;
-    let canonical = json!({ "parts": [{ "id": util::uuid()?, "type": "text", "text": prompt }] });
-    http::send_main_cn(&token, &user_id, &client_message_id, &canonical)?;
-
-    let chat_id = format!("chatcmpl-{}", &util::uuid()?.replace('-', "")[..32]);
-    let mut output = Output::new(&requested, &chat_id);
-    let started_at = sdk::now();
-    let result = (|| -> Result<String> {
-        loop {
-            let now = sdk::now();
-            if now.saturating_sub(started_at) > CHAT_TIMEOUT_MS {
-                return Err(poll_timeout("Today AI 回复超过 30 分钟仍未结束"));
-            }
-            if now.saturating_sub(started_at) > IDLE_TIMEOUT_MS {
-                return Err(poll_timeout(
-                    "等待 Today AI 回复超过 90 秒没有新进展（上游可能仍在生成）",
-                ));
-            }
-            let history = http::history_cn(&token, &user_id, &baseline)?;
-            if !history.reply.trim().is_empty() {
-                return Ok(history.reply);
-            }
-            if sdk::now().saturating_sub(started_at) > IDLE_TIMEOUT_MS {
-                return Err(poll_timeout(
-                    "等待 Today AI 回复超过 90 秒没有新进展（上游可能仍在生成）",
-                ));
-            }
-            sdk::sleep(POLL_INTERVAL_MS)?;
-        }
-    })();
-    account::unchanged(&record)?;
-    let reply = match result {
-        Ok(reply) => reply,
-        Err(mut error) => return finish_error(&mut output, &mut error, &[&token]),
-    };
-    finish_reply(&mut output, &bridge, &reply, &token, false)
+    finish_reply(&mut output, &bridge, &final_answer, &token, false)
 }
 
 /// 输出最终回复：工具模式解析工具调用，普通文本输出 content/stop/[DONE]。
@@ -707,6 +608,7 @@ mod tests {
         assert!(!is_reply_to(&reply, "cm-1"));
         assert!(!is_done(&reply));
         reply["state"] = json!("interrupted");
+        reply["isFinal"] = json!(true);
         assert!(is_done(&reply));
         reply["state"] = json!("failed");
         assert!(is_failed(&reply));
@@ -746,9 +648,22 @@ mod tests {
     }
 
     #[test]
-    fn region_dispatch_uses_reference_for_cn_and_task_for_global() {
-        assert_eq!(dispatch(Region::Cn), Dispatch::Reference);
-        assert_eq!(dispatch(Region::Global), Dispatch::Task);
+    fn intermediate_fragments_and_other_threads_are_not_accepted() {
+        // 国内站实测：中间片段（如开场白）state=completed 但 isFinal=false，不能当成完成。
+        let mut frag = json!({
+            "role": "assistant", "state": "completed", "isFinal": false,
+            "originClientMessageId": "cm-turn-1", "id": "m1",
+            "body": {"parts": [{"messageType": "text", "content": {"text": "我先把包重新发一遍"}}]}
+        });
+        assert!(is_turn_reply(&frag, "cm-turn-1"));
+        assert!(!is_done(&frag));
+        assert!(!is_turn_reply(&frag, "cm-other-request"));
+        frag["role"] = json!("user");
+        assert!(!is_turn_reply(&frag, "cm-turn-1"));
+
+        frag["role"] = json!("assistant");
+        frag["isFinal"] = json!(true);
+        assert!(is_done(&frag));
     }
 
     #[test]

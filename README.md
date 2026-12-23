@@ -39,3 +39,17 @@ node scripts/verify.mjs dist/<id>-<version>-wasm32-unknown-unknown.zip
 ## 权限说明
 
 联网来源与所需宿主能力见 `wasm.json`。插件不读取本地目录，不携带 UI。
+
+## 更新记录
+
+### 0.1.2
+- **国内站对话改用 canonical 独立任务会话（`new_task`），彻底修复串上下文、串答案与提前截断**（基于国内站真实账号实测）：
+  - 实测旧版 `isMainChat: true` 主会话在客户端未传历史的情况下仍能复述上一轮暗号——所有插件请求与 App 主对话共享同一上下文；并发请求会被上游合并进同一执行上下文，实测两个并发不同模型请求都拿到了合并后的同一段文本，且其中一条 `originClientMessageId` 属于另一请求。
+  - 实测旧版轮询 `/v2/messages` 不校验消息归属、`createdAt` 用不等精度微秒字符串比大小、且见到非空文字立即返回——上游先发 `👍`（`isFinal=false`）或开场白片段、隔 30~60 秒才出 `isFinal=true` 正式结果时，旧版会把开场白直接交差或串到上一轮回复与系统主动推送（`asst_proactive`）。
+  - 国内站 `new_task` 实测可用：首轮 `target: { type: "new_task", surface: "task_panel" }` 返回 202 顶层平铺的独立 `conversationId`/`taskId`，多轮在同一独立会话延续；插件正确解析顶层平铺与 `data` 包裹两种响应。
+- **轮询精确匹配与完成判断**：每次拉当前独立会话最新 50 条（不再误用 `paging.nextCursor` 翻页游标作 `after`），严格按 `originClientMessageId`/`originClientMessageIds` 匹配本轮 assistant 回复；只认 `isFinal == true` 判完成，忽略 `state=completed, isFinal=false` 的中间片段；拿到最终结果后一次性输出干净正文。
+- **切档防竞争、核对真实档位与有限重试**：把「核对/切换档位 + 发消息入队」放进同一把 `AccountLock` 串行执行；切档前先 `GET /v1/model-services/selection` 核对上游真实选中档位（不再盲信本地缓存跳过），PUT 后复核一致才发消息；官方档位继续用实测稳定的 Android `PUT model-services/selection`（`type:"official"`），对 5xx/429 最多重试 3 次，400/404/405/422/501 回退国内站实测 200 的 `pricing/model-option`；切档失败明确报错，不再静默用其它模型冒充回答。
+- **超时与错误分类修正**：无进展空闲超时从错误的「总耗时 90 秒硬掐断」改为真正按最近进展时间计算的 150 秒，轮询 5xx/429 自动重试（最多连续 5 次）；区分权限/套餐 403（`permission_denied`）与凭据失效（`CREDENTIAL_EXPIRED`），权限 403 不再误报登录过期触发宿主续期，错误文案兼容 `detail` 字段。
+
+### 0.1.1
+- 首个国内站独立发布版本（Android 参考协议）。

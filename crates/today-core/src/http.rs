@@ -14,8 +14,6 @@ pub const CN_UA: &str =
     "Today/1.28.2 Version/1.28.2 Build/3351 Device/(Android)(arm64; Android 16) NetType/WiFi";
 /// 仅用于国内站参考 CN 协议的 Android 客户端能力声明。
 pub const CN_CLIENT_CAPS: &str = "chat.brief_card.v1,chat.qa_cardflow_single.v1,chat.health_metric_card.v1,chat.automation_card.v1,chat.follow_up_recommendations.v1,chat.message_reactions.unicode.v1,chat.browser.v1,connectors.account_management.v1";
-/// 国内站历史轮询固定取最近 16 条。
-const CN_HISTORY_LIMIT_PATH: &str = "/v2/messages?limit=16";
 
 pub struct Reply {
     pub status: u16,
@@ -52,6 +50,8 @@ fn base_headers(
     let mut headers = json!({
         "accept": "application/json",
         "accept-language": region.accept_language(),
+        "origin": region.web_base(),
+        "referer": format!("{}/", region.web_base()),
         "x-app-version": crate::region::APP_VERSION,
         "x-client-capabilities": capabilities,
         "x-client-platform": crate::region::CLIENT_PLATFORM,
@@ -149,11 +149,14 @@ pub fn request_json(
     body: Option<&Value>,
     model_services: bool,
 ) -> Result<Value> {
-    let headers = if model_services {
+    let mut headers = if model_services {
         model_headers(region, token, device)
     } else {
         headers(region, Some(token), device, body.is_some())
     };
+    if body.is_some() {
+        headers["content-type"] = json!("application/json");
+    }
     let reply = request_raw(region, method, &region.api(path), headers, body, &[token])?;
     ok(region, reply, &[token])
 }
@@ -458,6 +461,22 @@ pub fn model_services_selection(region: Region, token: &str, device: &str) -> Re
     )
 }
 
+/// 上游当前真实选中的官方/自定义档位 optionId（`data.selection.optionId`）。
+pub fn current_model_services_option(
+    region: Region,
+    token: &str,
+    device: &str,
+) -> Result<Option<String>> {
+    let payload = model_services_selection(region, token, device)?;
+    Ok(payload
+        .pointer("/data/selection/optionId")
+        .and_then(Value::as_str)
+        .or_else(|| payload.pointer("/selection/optionId").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string))
+}
+
 /// 自定义模型配置列表，最多拉 5 页。
 pub fn custom_model_configs(region: Region, token: &str, device: &str) -> Result<Vec<Value>> {
     let mut items = Vec::new();
@@ -539,7 +558,7 @@ pub fn put_model_services_selection(
         let user_id = current_user_id(region)?;
         return put_selection_cn(token, &user_id, option_id);
     }
-    request_json(
+    let reply = request_json(
         region,
         "PUT",
         "/v1/model-services/selection",
@@ -547,8 +566,21 @@ pub fn put_model_services_selection(
         device,
         Some(&selection_body(region, option_id, provider_id)),
         true,
-    )
-    .map(|_| ())
+    )?;
+    if let Some(returned) = reply
+        .pointer("/data/selection/optionId")
+        .and_then(Value::as_str)
+        .or_else(|| reply.pointer("/selection/optionId").and_then(Value::as_str))
+    {
+        if !returned.trim().is_empty() && returned.trim() != option_id {
+            return Err(Error::http(
+                502,
+                format!("上游模型切档未生效：期望 {option_id}，实际仍为 {returned}"),
+            )
+            .with_code("option_mismatch"));
+        }
+    }
+    Ok(())
 }
 
 pub fn put_model_option(region: Region, token: &str, device: &str, option_id: &str) -> Result<()> {
@@ -566,25 +598,26 @@ pub fn put_model_option(region: Region, token: &str, device: &str, option_id: &s
 
 // ── 会话 ──────────────────────────────────────────────────────────────
 
+#[derive(Debug)]
 pub struct Accepted {
     pub conversation_id: String,
+    pub thread_id: String,
     pub task_id: String,
 }
 
-/// 追加一条 canonical 消息。`create=true` 新建任务会话，否则复用既有会话。
-#[allow(clippy::too_many_arguments)]
+/// 发送一条 canonical 消息：`conversation_id` 非空时追加到既有独立任务会话，
+/// 否则以 `target: { type: "new_task", surface: "task_panel" }` 新建独立任务会话。
 pub fn append_message(
     region: Region,
     token: &str,
     device: &str,
     client_message_id: &str,
     body: &Value,
-    create: bool,
     conversation_id: &str,
     task_id: &str,
 ) -> Result<Accepted> {
     let mut request = json!({ "clientMessageId": client_message_id, "body": body });
-    if create {
+    if conversation_id.is_empty() {
         request["target"] = json!({ "type": "new_task", "surface": "task_panel" });
     } else {
         request["isMainChat"] = json!(false);
@@ -602,34 +635,72 @@ pub fn append_message(
         Some(&request),
         false,
     )?;
-    let message = payload["data"]["canonicalMessage"].clone();
-    let conversation_id = message["conversationId"]
-        .as_str()
+    accepted(&payload, conversation_id, task_id)
+}
+
+fn pick_text(values: &[Option<&str>]) -> Option<String> {
+    values
+        .iter()
+        .copied()
+        .flatten()
         .map(str::trim)
-        .filter(|id| !id.is_empty())
+        .find(|value| !value.is_empty())
         .map(str::to_string)
-        .or_else(|| (!conversation_id.is_empty()).then(|| conversation_id.to_string()))
-        .ok_or_else(|| {
-            Error::http(502, "Today AI 未返回会话标识，无法继续轮询").with_code("protocol_error")
-        })?;
-    let task_id = message["taskId"]
-        .as_str()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| task_id.to_string());
+}
+
+/// 从 `POST /v1/messages` 响应提取会话/线程/任务标识。
+/// 实测国内站 202 响应字段直接平铺在顶层（`threadId` / `taskId` / `conversationId` /
+/// `canonicalMessage{...}`），部分场景则用 `{data: {...}}` 包裹，两种形状都兼容。
+pub fn accepted(payload: &Value, known_conversation: &str, known_task: &str) -> Result<Accepted> {
+    let data = if payload["data"].is_object() {
+        &payload["data"]
+    } else {
+        payload
+    };
+    let canonical = &data["canonicalMessage"];
+    let conversation_id = pick_text(&[
+        data["conversationId"].as_str(),
+        canonical["conversationId"].as_str(),
+        data["message"]["conversationId"].as_str(),
+        payload["conversationId"].as_str(),
+        Some(known_conversation),
+    ])
+    .unwrap_or_default();
+    let thread_id = pick_text(&[
+        data["threadId"].as_str(),
+        canonical["threadId"].as_str(),
+        data["message"]["threadId"].as_str(),
+        payload["threadId"].as_str(),
+    ])
+    .unwrap_or_default();
+    if conversation_id.is_empty() {
+        return Err(Error::http(
+            502,
+            "Today AI 未返回独立会话标识（conversationId），无法精确轮询回复",
+        )
+        .with_code("protocol_error"));
+    }
+    let task_id = pick_text(&[
+        data["taskId"].as_str(),
+        canonical["taskId"].as_str(),
+        data["message"]["taskId"].as_str(),
+        payload["taskId"].as_str(),
+        Some(known_task),
+    ])
+    .unwrap_or_default();
     Ok(Accepted {
         conversation_id,
+        thread_id,
         task_id,
     })
 }
 
 pub struct Page {
     pub items: Vec<Value>,
-    pub next_cursor: Option<String>,
 }
 
 /// 历史读取；`after` 游标可能含 `+`/`=`，必须 URL 转义。
+/// 有真实 `conversation_id` 时按会话查，否则拉主会话（`isMainChat=true`）。
 pub fn history(
     region: Region,
     token: &str,
@@ -638,10 +709,14 @@ pub fn history(
     after: Option<&str>,
     limit: usize,
 ) -> Result<Page> {
-    let mut path = format!(
-        "/v1/conversations/messages?conversationId={}&limit={limit}",
-        util::encode_uri_component(conversation_id)
-    );
+    let mut path = if conversation_id.is_empty() {
+        format!("/v1/conversations/messages?isMainChat=true&limit={limit}")
+    } else {
+        format!(
+            "/v1/conversations/messages?conversationId={}&limit={limit}",
+            util::encode_uri_component(conversation_id)
+        )
+    };
     if let Some(after) = after.filter(|after| !after.is_empty()) {
         path.push_str("&after=");
         path.push_str(&util::encode_uri_component(after));
@@ -653,19 +728,13 @@ pub fn history(
         .or_else(|| data["messages"].as_array())
         .cloned()
         .unwrap_or_default();
-    let next_cursor = data["paging"]["nextCursor"]
-        .as_str()
-        .map(str::trim)
-        .filter(|cursor| !cursor.is_empty())
-        .map(str::to_string);
-    Ok(Page { items, next_cursor })
+    Ok(Page { items })
 }
 
-// ── 国内站参考 CN 协议（Android 客户端） ────────────────────────────────
+// ── 国内站 Android 客户端通道（仅用于官方模型目录与官方档位切换） ──────────
 //
-// 国内站 App 走的是另一套简化协议：`POST /v1/messages` 主会话发送后，
-// 轮询 `GET /v2/messages?limit=16` 取最新 assistant 文本（上游无 SSE）。
-// 该协议只在 `Region::Cn` 生效，其它站点仍走 canonical 会话流程。
+// 国内站官方目录与官方档位切换用 Android 头 + `type: "official"` 实测稳定 200；
+// 对话发送与回复轮询统一走上方 canonical `new_task` 独立任务会话，不再用 `/v2/messages`。
 
 /// 内部：国内站 CN 协议请求。域名只经 `Region::Cn.api`，token 只作为脱敏密钥，
 /// 响应统一交给 `ok` 判定 2xx + 业务成功。
@@ -685,89 +754,6 @@ fn cn_request(
         &[token],
     )?;
     ok(Region::Cn, reply, &[token])
-}
-
-/// 主会话发送请求体：`{isMainChat:true, clientMessageId, body}`。
-fn main_request_body(client_message_id: &str, body: &Value) -> Value {
-    json!({
-        "isMainChat": true,
-        "clientMessageId": client_message_id,
-        "body": body
-    })
-}
-
-/// 国内站主会话发送；上游只回 202，不解析 conversationId。
-pub fn send_main_cn(
-    token: &str,
-    user_id: &str,
-    client_message_id: &str,
-    body: &Value,
-) -> Result<()> {
-    let request = main_request_body(client_message_id, body);
-    cn_request("POST", "/v1/messages", token, user_id, Some(&request)).map(|_| ())
-}
-
-/// 国内站历史轮询结果：`latest_created` 为观察到的最大 `createdAt`（无则沿用基线），
-/// `reply` 为基线之后最新的一条非空 assistant 文本。
-pub struct LegacyHistory {
-    pub latest_created: String,
-    pub reply: String,
-}
-
-/// 单条 history entry 的文本：`messages[].content.text` 优先，回落 `content.markdown`，多段换行连接。
-fn entry_text(entry: &Value) -> String {
-    let mut out = String::new();
-    if let Some(messages) = entry["messages"].as_array() {
-        for part in messages {
-            let content = &part["content"];
-            let text = content["text"]
-                .as_str()
-                .or_else(|| content["markdown"].as_str())
-                .unwrap_or("");
-            if !text.is_empty() {
-                if !out.is_empty() {
-                    out.push('\n');
-                }
-                out.push_str(text);
-            }
-        }
-    }
-    out.trim().to_string()
-}
-
-/// 纯解析：`data[]` 里更新 `latest_created`，并挑基线之后最新的非空 assistant 文本。
-fn parse_history(payload: &Value, baseline: &str) -> LegacyHistory {
-    let rows = payload["data"].as_array().cloned().unwrap_or_default();
-    let mut latest_created = baseline.to_string();
-    let mut reply = String::new();
-    let mut best_created = String::new();
-    for entry in &rows {
-        let created = entry["createdAt"].as_str().unwrap_or("");
-        if created > latest_created.as_str() {
-            latest_created = created.to_string();
-        }
-        if entry["role"].as_str() != Some("assistant") {
-            continue;
-        }
-        if !baseline.is_empty() && created <= baseline {
-            continue;
-        }
-        let text = entry_text(entry);
-        if !text.is_empty() && created >= best_created.as_str() {
-            best_created = created.to_string();
-            reply = text;
-        }
-    }
-    LegacyHistory {
-        latest_created,
-        reply,
-    }
-}
-
-/// 国内站拉历史：`GET /v2/messages?limit=16`。
-pub fn history_cn(token: &str, user_id: &str, baseline: &str) -> Result<LegacyHistory> {
-    let payload = cn_request("GET", CN_HISTORY_LIMIT_PATH, token, user_id, None)?;
-    Ok(parse_history(&payload, baseline))
 }
 
 #[cfg(test)]
@@ -818,60 +804,51 @@ mod tests {
     }
 
     #[test]
-    fn main_request_body_has_the_exact_cn_shape() {
-        let body = json!({ "parts": [{ "id": "part_text", "type": "text", "text": "hi" }] });
-        let request = main_request_body("cm-1", &body);
-        assert_eq!(request["isMainChat"], true);
-        assert_eq!(request["clientMessageId"], "cm-1");
-        assert_eq!(request["body"], body);
-        assert_eq!(request.as_object().unwrap().len(), 3);
-        assert!(request.get("conversationId").is_none());
-        assert!(request.get("taskId").is_none());
+    fn accepted_parses_cn_flat_202_response() {
+        // 国内站实测 202 响应：字段平铺在顶层，无 data 外层包裹。
+        let flat = accepted(
+            &json!({
+                "threadId": "th-1", "messageId": "m-1", "clientMessageId": "cm-1",
+                "taskId": "task-1", "conversationId": "conv-1",
+                "canonicalMessage": {
+                    "id": "m-1", "conversationId": "conv-1", "threadId": "th-1", "taskId": "task-1"
+                },
+                "isDuplicate": false
+            }),
+            "",
+            "",
+        )
+        .unwrap();
+        assert_eq!(flat.conversation_id, "conv-1");
+        assert_eq!(flat.thread_id, "th-1");
+        assert_eq!(flat.task_id, "task-1");
     }
 
     #[test]
-    fn history_parsing_respects_baseline_role_text_and_latest() {
-        let payload = json!({ "data": [
-            {
-                "role": "assistant", "createdAt": "2026-01-01T00:00:00Z",
-                "messages": [{ "content": { "text": "too old" } }]
-            },
-            {
-                "role": "user", "createdAt": "2026-01-02T00:00:00Z",
-                "messages": [{ "content": { "text": "user text" } }]
-            },
-            {
-                "role": "assistant", "createdAt": "2026-01-03T00:00:00Z",
-                "messages": [
-                    { "content": { "text": "first" } },
-                    { "content": { "markdown": "**second**" } },
-                    { "content": {} }
-                ]
-            },
-            {
-                "role": "assistant", "createdAt": "2026-01-02T12:00:00Z",
-                "messages": [{ "content": { "text": "older" } }]
-            }
-        ]});
-        let parsed = parse_history(&payload, "2026-01-01T12:00:00Z");
-        assert_eq!(parsed.latest_created, "2026-01-03T00:00:00Z");
-        assert_eq!(parsed.reply, "first\n**second**");
-    }
+    fn accepted_handles_wrapped_payload_and_known_conversation() {
+        let wrapped = accepted(
+            &json!({"data":{"canonicalMessage":{"conversationId":"conv-2","taskId":"task-2"}}}),
+            "",
+            "",
+        )
+        .unwrap();
+        assert_eq!(wrapped.conversation_id, "conv-2");
+        assert_eq!(wrapped.task_id, "task-2");
 
-    #[test]
-    fn history_parsing_falls_back_to_baseline_and_skips_empty_text() {
-        let payload = json!({ "data": [
-            { "role": "assistant", "createdAt": "2026-01-01T00:00:00Z", "messages": [] },
-            { "role": "assistant", "createdAt": "2026-01-02T00:00:00Z",
-              "messages": [{ "content": { "text": "   " } }] }
-        ]});
-        let parsed = parse_history(&payload, "2026-01-01T00:00:00Z");
-        assert_eq!(parsed.reply, "");
-        assert_eq!(parsed.latest_created, "2026-01-02T00:00:00Z");
+        // 追加消息时已知会话，响应未回 conversationId：沿用已知会话，绝不把 threadId 当会话 ID。
+        let reuse = accepted(
+            &json!({"threadId":"th-9","taskId":"task-9"}),
+            "conv-known",
+            "task-known",
+        )
+        .unwrap();
+        assert_eq!(reuse.conversation_id, "conv-known");
+        assert_eq!(reuse.thread_id, "th-9");
+        assert_eq!(reuse.task_id, "task-9");
 
-        let empty = parse_history(&json!({}), "baseline");
-        assert_eq!(empty.latest_created, "baseline");
-        assert_eq!(empty.reply, "");
+        // 既无会话也无已知会话时明确报错，不回退到 threadId 冒充 conversationId。
+        let err = accepted(&json!({"threadId":"th-only"}), "", "").unwrap_err();
+        assert_eq!(err.status, Some(502));
     }
 
     #[test]
